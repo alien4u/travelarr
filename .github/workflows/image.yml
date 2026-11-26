@@ -1,4 +1,5 @@
-# Runs the unit tests, then publishes ghcr.io/alien4u/travelarr:
+# Runs the unit tests, then publishes ghcr.io/alien4u/travelarr and the same image as alien4u/travelarr on Docker Hub
+# (Community Apps reads its statistics from Docker Hub only):
 #   main      -> :latest (the only tag that moves; only pushes that change src/ or this file run, so a docs commit
 #                never shows as an update)
 #   tag vX.Y.Z -> :X.Y.Z (must match VERSION in src/app/main.py; never overwritten; tag pushes ignore paths)
@@ -29,6 +30,7 @@ jobs:
       packages: write
     env:
       IMAGE: ghcr.io/alien4u/travelarr
+      HUB_IMAGE: docker.io/alien4u/travelarr
       PLATFORMS: linux/amd64,linux/arm64
     steps:
       - uses: actions/checkout@v7
@@ -57,13 +59,18 @@ jobs:
         run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to Docker Hub
+        run: echo "$TOKEN" | docker login -u "$USERNAME" --password-stdin
+        env:
+          USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Build
         # every platform is built before anything is pushed; Push reuses this build from the builder's cache
         run: |
           docker buildx build --platform "$PLATFORMS" \
             --label org.opencontainers.image.revision="$GITHUB_SHA" \
             --label org.opencontainers.image.version="${{ steps.tag.outputs.version }}" \
-            -t "$IMAGE:${{ steps.tag.outputs.tag }}" src
+            -t "$IMAGE:${{ steps.tag.outputs.tag }}" -t "$HUB_IMAGE:${{ steps.tag.outputs.tag }}" src
       - name: Push
         shell: bash
         env:
@@ -98,4 +105,4 @@ jobs:
           docker buildx build --platform "$PLATFORMS" --push \
             --label org.opencontainers.image.revision="$GITHUB_SHA" \
             --label org.opencontainers.image.version="${{ steps.tag.outputs.version }}" \
-            -t "$IMAGE:$tag" src
+            -t "$IMAGE:$tag" -t "$HUB_IMAGE:$tag" src
