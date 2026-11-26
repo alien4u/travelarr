@@ -1,8 +1,8 @@
 <?xml version="1.0"?>
 <Container version="2">
   <Name>travelarr</Name>
-  <Repository>ghcr.io/alien4u/travelarr:latest</Repository>
-  <Registry>https://github.com/users/alien4u/packages/container/package/travelarr</Registry>
+  <Repository>alien4u/travelarr:latest</Repository>
+  <Registry>https://hub.docker.com/r/alien4u/travelarr</Registry>
   <Network>bridge</Network>
   <Privileged>false</Privileged>
   <Support>https://github.com/alien4u/travelarr/issues</Support>

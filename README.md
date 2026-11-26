@@ -59,9 +59,9 @@ travel NAS.
 
 ## Installation
 
-The image is published for `linux/amd64` and `linux/arm64` (including Raspberry Pi 4 and 5) at
-`ghcr.io/alien4u/travelarr`. It runs as UID 99 / GID 100 (Unraid's `nobody:users`), so the files it copies are owned
-like everything else on your shares.
+The image is published for `linux/amd64` and `linux/arm64` (including Raspberry Pi 4 and 5) as `alien4u/travelarr` on
+Docker Hub and as `ghcr.io/alien4u/travelarr`; both are the same image. It runs as UID 99 / GID 100 (Unraid's
+`nobody:users`), so the files it copies are owned like everything else on your shares.
 
 ### Unraid
 
