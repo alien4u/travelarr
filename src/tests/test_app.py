@@ -933,6 +933,39 @@ class DownloadTest(PlexFixture):
         self.assertEqual(self.store.job(jid)["status"], "done")
         self.assertEqual(self.read(LOOSE), self.fake.parts[1002])
 
+    def test_cancel_ends_a_long_retry_wait(self):
+        self.store.set("retry_forever", True)
+        self.dl.backoff = 300.0   # the first wait is the full five minutes
+        self.fake.drop_every[1002] = 100_000
+        jid = self.queue("102")
+        t = threading.Thread(target=self.dl._process, args=(self.store.next_queued(),), daemon=True)
+        t.start()
+        deadline = time.monotonic() + 10
+        while (self.dl.snapshot() or {}).get("state") != "retrying" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertGreater(self.dl.snapshot()["retry_in"], 200)
+        self.dl.cancel(jid + 1000)   # another job's cancel does not end this one's wait
+        t.join(0.3)
+        self.assertTrue(t.is_alive())
+        self.assertEqual(self.c.post(f"/api/jobs/{jid}/cancel").status_code, 200)
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(self.store.job(jid)["status"], "cancelled")
+        self.assertFalse(os.path.lexists(self.part(LOOSE)))
+
+    def test_stop_ends_a_long_retry_wait(self):
+        self.dl.backoff = 300.0
+        self.fake.drop_every[1002] = 100_000
+        self.queue("102")
+        t = threading.Thread(target=self.dl._process, args=(self.store.next_queued(),), daemon=True)
+        t.start()
+        deadline = time.monotonic() + 10
+        while (self.dl.snapshot() or {}).get("state") != "retrying" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.dl.stop()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+
     def test_repeated_unvalidated_drops_give_up(self):
         self.fake.no_etag.add(1002)
         self.fake.drop_every[1002] = 100_000
