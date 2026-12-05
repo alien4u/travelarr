@@ -340,12 +340,14 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
             gw.select_server(body["id"], body.get("name"), body.get("preferredUrl"),
                              bool(body.get("allowRelay")))
         dl.wake()  # jobs waiting for this server can run again
+        dl.reconnected()  # and one waiting to retry tries the new connection now
         gw.server()
         return {"conn": gw.conn}
 
     @app.post("/api/connect")
     def connect():
         gw.reset()
+        dl.reconnected()  # a download waiting to retry tries again now
         gw.server()
         return {"conn": gw.conn}
 
@@ -368,6 +370,7 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
                 return err(400, "The longest wait between retries must be a number of minutes, 1 or more",
                            "bad_request")
             store.set("retry_max_minutes", min(minutes, 1440.0))
+            dl.wake()  # a wait already longer than this ends
         if "retryForever" in body:
             store.set("retry_forever", body["retryForever"] is True)
         if "mediaVersion" in body:

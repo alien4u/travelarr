@@ -195,6 +195,7 @@ class Downloader:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._interrupt = threading.Event()  # makes a retry wait look again: a stop, a cancel, a wake
+        self._reconnected = 0.0  # time.monotonic() of the last connection change made by the user
         self._cancel: set[int] = set()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()  # current, _received, _samples, transitions
@@ -223,6 +224,12 @@ class Downloader:
         self._wake.set()
         self._interrupt.set()
 
+    def reconnected(self) -> None:
+        """The user changed or re-made the Plex connection: a download waiting to
+        retry tries again now."""
+        self._reconnected = time.monotonic()
+        self._interrupt.set()
+
     def cancel(self, job_id: int) -> None:
         self._cancel.add(job_id)
         self._interrupt.set()
@@ -244,15 +251,20 @@ class Downloader:
         return None if self.retry_forever() else self.max_attempts
 
     def _wait_to_retry(self, job: dict, seconds: float) -> bool:
-        """Wait before the next try, but the wait can be minutes, so no longer than
-        it takes to stop, to cancel this job, or to select another Plex server (the
-        next try then hands the job back to the queue). True when stopping."""
-        deadline = time.monotonic() + seconds
+        """Wait before the next try. The wait can be minutes, so it ends early when
+        the downloader stops, the job is cancelled, the user changes or re-makes the
+        Plex connection (another server hands the job back to the queue on the next
+        try), or the longest wait is set lower. A wake for anything else leaves it
+        alone. True when stopping."""
+        started = time.monotonic()
         while True:
             self._interrupt.clear()  # before the checks, so a change after them still ends the wait
-            left = deadline - time.monotonic()
+            until = started + min(seconds, self.retry_max_minutes() * 60.0)
+            self._set(retry_at=until)  # the countdown shown follows a lowered maximum
+            left = until - time.monotonic()
             other = bool(job["server_id"]) and self.store.get("server_id") != job["server_id"]
-            if self._stop.is_set() or job["id"] in self._cancel or other or left <= 0:
+            if (self._stop.is_set() or job["id"] in self._cancel or other
+                    or self._reconnected >= started or left <= 0):
                 return self._stop.is_set()
             self._interrupt.wait(left)
 

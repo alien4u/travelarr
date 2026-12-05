@@ -974,6 +974,55 @@ class DownloadTest(PlexFixture):
         self.assertEqual((job["status"], job["note"]), ("queued", worker.WAITING))
         self.assertTrue(os.path.lexists(self.part(LOOSE)))   # the partial is kept for later
 
+    def waiting_to_retry(self, rk="102", pid=1002):
+        """A download whose connection dropped once, now in a five-minute retry wait."""
+        self.store.set("retry_forever", True)
+        self.dl.backoff = 300.0
+        self.fake.drop_after[pid] = 100_000
+        jid = self.queue(rk)
+        t = threading.Thread(target=self.dl._process, args=(self.store.next_queued(),), daemon=True)
+        t.start()
+        deadline = time.monotonic() + 10
+        while (self.dl.snapshot() or {}).get("state") != "retrying" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertGreater(self.dl.snapshot()["retry_in"], 200)
+        return jid, t
+
+    def retried_at_once(self, jid, t):
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(self.store.job(jid)["status"], "done")
+        self.assertEqual(self.read(LOOSE), self.fake.parts[1002])
+
+    def test_connecting_again_retries_at_once(self):
+        jid, t = self.waiting_to_retry()
+        self.assertEqual(self.connect().status_code, 200)   # Settings > Connect again
+        self.retried_at_once(jid, t)
+
+    def test_a_new_address_for_the_same_server_retries_at_once(self):
+        jid, t = self.waiting_to_retry()
+        r = self.c.post("/api/server", json={"id": "srv1", "name": "Home"})
+        self.assertEqual(r.status_code, 200)
+        self.retried_at_once(jid, t)
+
+    def test_a_connection_change_before_the_wait_does_not_skip_it(self):
+        self.dl.reconnected()
+        jid, t = self.waiting_to_retry()
+        t.join(0.3)
+        self.assertTrue(t.is_alive())
+        self.dl.cancel(jid)
+        t.join(5)
+
+    def test_a_lower_longest_wait_ends_a_wait_already_past_it(self):
+        jid, t = self.waiting_to_retry()
+        self.assertEqual(self.c.post("/api/settings", json={"retryMaxMinutes": 2}).status_code, 200)
+        t.join(0.3)
+        self.assertTrue(t.is_alive())                        # two minutes are not up
+        self.assertLessEqual(self.dl.snapshot()["retry_in"], 120)  # and the countdown follows
+        self.store.set("retry_max_minutes", 0.0001)
+        self.dl.wake()
+        self.retried_at_once(jid, t)
+
     def test_stop_ends_a_long_retry_wait(self):
         self.dl.backoff = 300.0
         self.fake.drop_every[1002] = 100_000
