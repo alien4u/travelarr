@@ -40,6 +40,9 @@ travel NAS.
 - Same folder layout as your home library (`Movies/...`, `TV-Shows/...`).
 - Downloads resume after dropped connections and restarts, and every resume is checked against the file on Plex, so
   a bad connection never leaves a corrupt file.
+- A lost connection is retried until it comes back, waiting longer after each failed try (up to 7 minutes), and the
+  header and the Queue show a connection-lost icon meanwhile. **Settings** has the longest wait, and a switch to
+  fail the download after 12 tries in a row instead.
 - Uses your home LAN when you are home and Plex Remote Access when you are away. Plex Relay stays off unless you allow
   it.
 - Queue with live speed and time left, and a History of everything copied.
