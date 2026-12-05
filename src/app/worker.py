@@ -194,7 +194,7 @@ class Downloader:
         self.store, self.gw, self.media_root, self.device = store, gw, media_root, device
         self._wake = threading.Event()
         self._stop = threading.Event()
-        self._interrupt = threading.Event()  # cuts a retry wait short: a stop, or any cancel
+        self._interrupt = threading.Event()  # makes a retry wait look again: a stop, a cancel, a wake
         self._cancel: set[int] = set()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()  # current, _received, _samples, transitions
@@ -221,6 +221,7 @@ class Downloader:
 
     def wake(self) -> None:
         self._wake.set()
+        self._interrupt.set()
 
     def cancel(self, job_id: int) -> None:
         self._cancel.add(job_id)
@@ -242,14 +243,16 @@ class Downloader:
     def _attempt_limit(self) -> int | None:
         return None if self.retry_forever() else self.max_attempts
 
-    def _wait_to_retry(self, jid: int, seconds: float) -> bool:
-        """Wait before the next try, but no longer than it takes to stop or to cancel
-        this job: the wait can be minutes. True when stopping."""
+    def _wait_to_retry(self, job: dict, seconds: float) -> bool:
+        """Wait before the next try, but the wait can be minutes, so no longer than
+        it takes to stop, to cancel this job, or to select another Plex server (the
+        next try then hands the job back to the queue). True when stopping."""
         deadline = time.monotonic() + seconds
         while True:
-            self._interrupt.clear()  # before the checks, so a cancel after them still ends the wait
+            self._interrupt.clear()  # before the checks, so a change after them still ends the wait
             left = deadline - time.monotonic()
-            if self._stop.is_set() or jid in self._cancel or left <= 0:
+            other = bool(job["server_id"]) and self.store.get("server_id") != job["server_id"]
+            if self._stop.is_set() or job["id"] in self._cancel or other or left <= 0:
                 return self._stop.is_set()
             self._interrupt.wait(left)
 
@@ -618,7 +621,7 @@ class Downloader:
                     log.info("retry %d for %s in %.0fs: %s", attempts, label(job), wait, e)
                     self._set(state="retrying", retry_at=time.monotonic() + wait, attempt=attempts,
                               max_attempts=limit, error=why[:300])
-                    if self._wait_to_retry(job["id"], wait):
+                    if self._wait_to_retry(job, wait):
                         raise JobError("shutting down") from None
                     if job["id"] in self._cancel:
                         raise Cancelled() from None

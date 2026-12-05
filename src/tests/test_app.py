@@ -953,6 +953,27 @@ class DownloadTest(PlexFixture):
         self.assertEqual(self.store.job(jid)["status"], "cancelled")
         self.assertFalse(os.path.lexists(self.part(LOOSE)))
 
+    def test_selecting_another_server_ends_a_long_retry_wait(self):
+        self.store.set("retry_forever", True)
+        self.dl.backoff = 300.0
+        self.fake.drop_every[1002] = 100_000
+        jid = self.queue("102")
+        t = threading.Thread(target=self.dl._process, args=(self.store.next_queued(),), daemon=True)
+        t.start()
+        deadline = time.monotonic() + 10
+        while (self.dl.snapshot() or {}).get("state") != "retrying" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.dl.wake()   # a wake alone (something queued, a setting saved) does not end the wait
+        t.join(0.3)
+        self.assertTrue(t.is_alive())
+        self.store.set("server_id", "other")   # what POST /api/server does, then it wakes the worker
+        self.dl.wake()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        job = self.store.job(jid)
+        self.assertEqual((job["status"], job["note"]), ("queued", worker.WAITING))
+        self.assertTrue(os.path.lexists(self.part(LOOSE)))   # the partial is kept for later
+
     def test_stop_ends_a_long_retry_wait(self):
         self.dl.backoff = 300.0
         self.fake.drop_every[1002] = 100_000
