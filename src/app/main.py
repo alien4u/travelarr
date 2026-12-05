@@ -28,7 +28,7 @@ from .resync import ResyncError
 from .store import Store, label, now
 from .worker import CHANGED, Downloader
 
-VERSION = "3.7.0"
+VERSION = "3.8.0"
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 LOCAL_NOTE = "deleted in Local Files"
 MAX_QUEUE_KEYS = 200  # bounds the Plex requests one queue call makes
@@ -305,6 +305,8 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
             "connError": gw._fail[1] if getattr(gw, "_fail", None) else None,
             "paused": bool(store.get("paused", False)),
             "reserveGb": store.get("reserve_gb", 10),
+            "retryForever": dl.retry_forever(),
+            "retryMaxMinutes": dl.retry_max_minutes(),
             "mediaVersion": gw.version_pref(),
             "plexOptimize": gw.optimize_on(),
             "mediaRoot": media_root,
@@ -357,6 +359,17 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
             if not math.isfinite(gb):
                 return err(400, "The free space to keep must be a number of GB", "bad_request")
             store.set("reserve_gb", max(0.0, gb))
+        if "retryMaxMinutes" in body:
+            try:
+                minutes = float(body["retryMaxMinutes"])
+            except (TypeError, ValueError):
+                minutes = math.nan
+            if not math.isfinite(minutes) or minutes < 1:
+                return err(400, "The longest wait between retries must be a number of minutes, 1 or more",
+                           "bad_request")
+            store.set("retry_max_minutes", min(minutes, 1440.0))
+        if "retryForever" in body:
+            store.set("retry_forever", body["retryForever"] is True)
         if "mediaVersion" in body:
             if body["mediaVersion"] not in VERSION_PREFS:
                 return err(400, f"mediaVersion must be one of {', '.join(VERSION_PREFS)}", "bad_request")

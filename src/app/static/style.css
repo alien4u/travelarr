@@ -25,6 +25,9 @@ a { color: var(--busy); }
   font-size: 13px; color: var(--muted); max-width: 60vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pill .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--muted); }
 .dot.ok { background: var(--ok); } .dot.busy { background: var(--busy); } .dot.bad { background: var(--bad); }
+.lost-icon { display: inline-flex; vertical-align: -3px; margin-right: 6px; color: var(--bad); animation: lost-pulse 1.6s ease-in-out infinite; }
+@keyframes lost-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .lost-icon { animation: none; } }
 
 .tabs { display: flex; gap: 4px; padding: 8px 12px; overflow-x: auto; border-bottom: 1px solid var(--line);
   position: sticky; top: 53px; z-index: 4; background: var(--bg); scrollbar-width: none; }

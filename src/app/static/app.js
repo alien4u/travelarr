@@ -64,6 +64,18 @@ function fmtEta(sec) {
   return `${(sec / 3600).toFixed(1)} h left`;
 }
 const fmtRate = n => `${fmtBytes(n || 0)}/s`;
+// Shown while a download has lost its connection and is waiting to retry.
+const LOST_SVG = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" '
+  + 'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<path d="M2 8.8a15 15 0 0 1 4.2-2.7M10.7 5.1A15 15 0 0 1 22 8.8M5 12.9a10 10 0 0 1 5.2-2.7'
+  + 'M16.8 11.4a10 10 0 0 1 2.2 1.5M8.5 16.4a5 5 0 0 1 7 0M12 20h.01M3 3l18 18"/></svg>';
+function lostIcon() {
+  const el = h('span', { class: 'lost-icon', role: 'img', title: 'Connection lost, retrying',
+    'aria-label': 'Connection lost, retrying' });
+  el.innerHTML = LOST_SVG;
+  return el;
+}
+const fmtWait = s => (s >= 90 ? `${Math.round(s / 60)} min` : `${s} s`);
 const pad = n => String(n ?? 0).padStart(2, '0');
 function jobTitle(j) {
   if (j.kind === 'episode') return `${j.show_title} S${pad(j.season)}E${pad(j.episode)} · ${j.title}`;
@@ -304,9 +316,11 @@ function paintPill() {
     else { dot = ''; text = st.serverName || 'Plex'; }
   }
   if (st.current) dot = 'busy';
+  const lost = !!st.current && st.current.state === 'retrying';
+  if (lost) text = `Connection lost, retrying · ${text}`;
   if (st.disk) text += ` · ${fmtBytes(st.disk.free)} free`;
   else text += ' · media folder missing';
-  $('#pill').replaceChildren(h('span', { class: `dot ${dot}` }), text);
+  $('#pill').replaceChildren(lost ? lostIcon() : h('span', { class: `dot ${dot}` }), text);
   const t = st.totals || {};
   const q = ((t.queued || {}).count || 0) + ((t.downloading || {}).count || 0);
   $('#qcount').textContent = q ? String(q) : '';
@@ -863,13 +877,14 @@ function paintQueue(box, d) {
     const done = `${fmtBytes(cur.bytes)} of ${fmtBytes(cur.size)}`;
     const line = {
       connecting: ['Connecting', fmtRate(cur.speed)],
-      retrying: [`Connection lost, retrying in ${cur.retry_in ?? 0} s (attempt ${cur.attempt} of ${cur.max_attempts})`,
+      retrying: [`Connection lost, retrying in ${fmtWait(cur.retry_in ?? 0)} (attempt ${cur.attempt}`
+        + `${cur.max_attempts ? ` of ${cur.max_attempts}` : ''})`,
         fmtRate(cur.speed)],
       finishing: ['Finishing: subtitles', fmtRate(cur.speed)],
       verifying: ['Verifying the file already downloaded', null],
     }[cur.state] || [done, fmtRate(cur.speed), fmtEta(cur.eta)];
     nodes.push(h('div', { class: 'panel' },
-      h('div', { style: 'font-weight:600' }, cur.title),
+      h('div', { style: 'font-weight:600' }, cur.state === 'retrying' ? lostIcon() : null, cur.title),
       h('div', { class: 'progress' }, h('div', { style: `width:${pct.toFixed(1)}%` })),
       h('div', { class: 'bar small muted', style: 'margin:0' },
         h('span', { class: 'grow' }, line.filter(Boolean).join(' · ')),
@@ -1106,6 +1121,11 @@ function renderSettings() {
     type: 'checkbox', checked: !!st.plexOptimize,
     onchange: async () => { await post('/api/settings', { plexOptimize: plexOptimize.checked }); toast('Saved'); refreshState(); },
   });
+  const retryMax = h('input', { type: 'number', min: '1', max: '1440', step: '1', value: st.retryMaxMinutes, style: 'width:110px' });
+  const retryForever = h('input', {
+    type: 'checkbox', checked: !!st.retryForever,
+    onchange: async () => { await post('/api/settings', { retryForever: retryForever.checked }); toast('Saved'); refreshState(); },
+  });
   const connLine = st.conn
     ? `Connected via ${st.conn.kind}: ${st.conn.url}`
     : st.connError ? `Not connected: ${st.connError}` : 'Not connected yet';
@@ -1140,6 +1160,17 @@ function renderSettings() {
         h('div', { class: 'bar', style: 'margin:0' }, reserve, h('button', {
           class: 'btn small', onclick: async () => { await post('/api/settings', { reserveGb: reserve.value }); toast('Saved'); refreshState(); },
         }, 'Save'))),
+      h('div', { class: 'field' }, h('label', { class: 'check' }, retryForever, 'Keep retrying when the connection is lost'),
+        h('p', { class: 'muted small' },
+          'A download that loses its connection waits and tries again, resuming where it stopped. With this on it ',
+          'keeps trying until the connection is back. With it off, the download fails after 12 tries in a row ',
+          'without new data, and you start it again from the Queue.')),
+      h('div', { class: 'field' }, h('label', {}, 'Longest wait between retries (minutes)'),
+        h('div', { class: 'bar', style: 'margin:0' }, retryMax, h('button', {
+          class: 'btn small', onclick: async () => { await post('/api/settings', { retryMaxMinutes: retryMax.value }); toast('Saved'); refreshState(); },
+        }, 'Save')),
+        h('p', { class: 'muted small' },
+          'The wait starts at 2 seconds and doubles after every failed try, up to this many minutes.')),
       h('div', { class: 'field' }, h('label', {}, 'When Plex has several versions of a title, copy'), version,
         h('p', { class: 'muted small' },
           'Any choice but All versions copies one version of each movie or episode; with a maximum, the best one ',

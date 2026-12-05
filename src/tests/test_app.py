@@ -68,6 +68,8 @@ class PlexFixture(unittest.TestCase):
                               env={}, gateway_factory=factory, start_worker=False)
         self.store, self.gw, self.dl = self.app.state.store, self.app.state.gw, self.app.state.dl
         self.dl.backoff = 0.01
+        # most tests want a lost connection to fail the job; the retry tests turn this back on
+        self.store.set("retry_forever", False)
         self.dl.chunk = 16 * 1024
         self.c = TestClient(self.app)
         self.c.__enter__()
@@ -878,6 +880,58 @@ class DownloadTest(PlexFixture):
         self.assertEqual(self.store.job(jid)["status"], "done")
         self.assertEqual(self.read(HEAT), self.fake.parts[1001])
         self.assertGreater(len(self.ranges(1001)), 3)
+
+    def test_retry_wait_doubles_up_to_the_setting(self):
+        self.dl.backoff = 2.0
+        self.assertEqual(self.dl.retry_max_minutes(), 7.0)
+        waits = [self.dl._retry_wait(n) for n in range(1, 13)]
+        self.assertEqual(waits, [2, 4, 8, 16, 32, 64, 128, 256, 420, 420, 420, 420])
+        self.assertEqual(self.dl._retry_wait(100_000), 420.0)
+        self.assertEqual(self.c.post("/api/settings", json={"retryMaxMinutes": 2}).json()["retryMaxMinutes"], 2.0)
+        self.assertEqual([self.dl._retry_wait(n) for n in (6, 7, 8)], [64, 120, 120])
+
+    def test_retry_settings_are_validated(self):
+        state = self.c.get("/api/state").json()
+        self.assertEqual((state["retryForever"], state["retryMaxMinutes"]), (False, 7.0))
+        for bad in ("inf", "nan", "", "ten", None, [1], 0, 0.5, -3):
+            self.assertEqual(self.c.post("/api/settings", json={"retryMaxMinutes": bad}).status_code, 400, bad)
+        self.assertEqual(self.dl.retry_max_minutes(), 7.0)
+        self.assertEqual(self.c.post("/api/settings", json={"retryMaxMinutes": "10"}).json()["retryMaxMinutes"], 10.0)
+        self.assertEqual(self.c.post("/api/settings", json={"retryMaxMinutes": 10 ** 6}).json()["retryMaxMinutes"], 1440.0)
+        self.assertIs(self.c.post("/api/settings", json={"retryForever": True}).json()["retryForever"], True)
+        self.assertIs(self.c.post("/api/settings", json={"retryForever": "yes"}).json()["retryForever"], False)
+
+    def test_retrying_forever_is_the_default(self):
+        class Unset:   # a store where neither setting was ever saved
+            def get(self, key, default=None):
+                return default
+        real, self.dl.store = self.dl.store, Unset()
+        try:
+            self.assertIs(self.dl.retry_forever(), True)
+            self.assertIsNone(self.dl._attempt_limit())
+            self.assertEqual(self.dl.retry_max_minutes(), 7.0)
+        finally:
+            self.dl.store = real
+
+    def test_long_outage_does_not_fail_the_job_when_retrying_forever(self):
+        # far more failures in a row than max_attempts, with no progress between them
+        self.store.set("retry_forever", True)
+        self.store.set("retry_max_minutes", 0.00001)
+        self.dl.max_attempts = 3
+        self.fake.drop_after[1002] = 100_000
+        real, calls = self.dl._attempt, []
+
+        def flaky(job, fd, have, hashing=None):
+            calls.append(have)
+            if 1 < len(calls) <= 41:
+                raise worker.requests.ConnectionError("network is down")
+            return real(job, fd, have, hashing)
+        self.dl._attempt = flaky
+        jid = self.queue("102")
+        self.drain()
+        self.assertGreater(len(calls), 41)
+        self.assertEqual(self.store.job(jid)["status"], "done")
+        self.assertEqual(self.read(LOOSE), self.fake.parts[1002])
 
     def test_repeated_unvalidated_drops_give_up(self):
         self.fake.no_etag.add(1002)

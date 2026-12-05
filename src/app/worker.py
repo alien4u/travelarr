@@ -16,6 +16,7 @@ import hashlib
 import itertools
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -34,7 +35,8 @@ from .store import label, now, protected, staging_rel
 log = logging.getLogger("travelarr.worker")
 
 CHUNK = 1 << 20  # bytes per read
-MAX_ATTEMPTS = 12  # consecutive failures without new progress: ~7 minutes of backoff
+MAX_ATTEMPTS = 12  # consecutive failures without new progress before a job fails, when retries are limited
+RETRY_MAX_MINUTES = 7  # default for the longest wait between two retries
 OVERLAP = 64 << 10  # re-read before every resume and compared with the disk
 CHECKPOINT_SECS = 10
 CHECKPOINT_BYTES = 256 << 20
@@ -202,7 +204,7 @@ class Downloader:
         self.last_error: str | None = None
         self.chunk = CHUNK
         self.max_attempts = MAX_ATTEMPTS
-        self.backoff = 2.0  # seconds, doubled per attempt, capped at 60
+        self.backoff = 2.0  # seconds, doubled per attempt, capped at retry_max_minutes()
         self._later: dict[int, tuple[float, float]] = {}  # job id -> (not before, last delay)
         self._cleaned: dict[int, float] = {}  # row id -> last cleanup attempt
 
@@ -221,6 +223,27 @@ class Downloader:
     def cancel(self, job_id: int) -> None:
         self._cancel.add(job_id)
 
+    def retry_forever(self) -> bool:
+        """Keep retrying a lost connection until it comes back, instead of failing
+        the job after max_attempts."""
+        return bool(self.store.get("retry_forever", True))
+
+    def retry_max_minutes(self) -> float:
+        """The longest wait between two retries, in minutes."""
+        try:
+            m = float(self.store.get("retry_max_minutes", RETRY_MAX_MINUTES))
+        except (TypeError, ValueError):
+            return float(RETRY_MAX_MINUTES)
+        return m if math.isfinite(m) and m > 0 else float(RETRY_MAX_MINUTES)
+
+    def _attempt_limit(self) -> int | None:
+        return None if self.retry_forever() else self.max_attempts
+
+    def _retry_wait(self, attempts: int) -> float:
+        """Seconds to wait before retry number `attempts`: doubled each time, up to
+        the maximum. The exponent is clamped so days of retries cannot overflow."""
+        return min(self.retry_max_minutes() * 60.0, self.backoff * 2 ** min(attempts - 1, 30))
+
     def reserve_bytes(self) -> int:
         return int(float(self.store.get("reserve_gb", 10)) * (1 << 30))
 
@@ -230,7 +253,7 @@ class Downloader:
             self._samples = collections.deque([(time.monotonic(), 0)])
             self.current = {"id": job["id"], "title": label(job), "size": int(job["size"] or 0),
                             "bytes": int(job["bytes_done"] or 0), "state": "connecting", "attempt": 0,
-                            "max_attempts": self.max_attempts, "retry_at": None, "error": None}
+                            "max_attempts": self._attempt_limit(), "retry_at": None, "error": None}
             self.transitions.append("connecting")
 
     def _set(self, **fields) -> None:
@@ -573,13 +596,14 @@ class Downloader:
                     attempts += 1
                     why = _why(e)
                     self.store.update(job["id"], note=f"retrying after: {why}"[:300])
-                    if attempts >= self.max_attempts:
+                    limit = self._attempt_limit()  # read each time: the setting can change mid-outage
+                    if limit is not None and attempts >= limit:
                         raise JobError(f"gave up after {attempts} attempts: {why}") from None
                     self.gw.invalidate()
-                    wait = min(60.0, self.backoff * 2 ** (attempts - 1))
+                    wait = self._retry_wait(attempts)
                     log.info("retry %d for %s in %.0fs: %s", attempts, label(job), wait, e)
                     self._set(state="retrying", retry_at=time.monotonic() + wait, attempt=attempts,
-                              error=why[:300])
+                              max_attempts=limit, error=why[:300])
                     if self._stop.wait(wait):
                         raise JobError("shutting down") from None
                     if job["id"] in self._cancel:
