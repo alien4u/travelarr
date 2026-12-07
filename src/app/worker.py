@@ -16,6 +16,7 @@ import hashlib
 import itertools
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -34,7 +35,8 @@ from .store import label, now, protected, staging_rel
 log = logging.getLogger("travelarr.worker")
 
 CHUNK = 1 << 20  # bytes per read
-MAX_ATTEMPTS = 12  # consecutive failures without new progress: ~7 minutes of backoff
+MAX_ATTEMPTS = 12  # consecutive failures without new progress before a job fails, when retries are limited
+RETRY_MAX_MINUTES = 7  # default for the longest wait between two retries
 OVERLAP = 64 << 10  # re-read before every resume and compared with the disk
 CHECKPOINT_SECS = 10
 CHECKPOINT_BYTES = 256 << 20
@@ -52,6 +54,11 @@ _dir_sync_warned = False
 
 
 class Cancelled(Exception):
+    pass
+
+
+class Paused(Exception):
+    """Downloads were paused during a retry wait: requeue keeping the partial."""
     pass
 
 
@@ -192,6 +199,8 @@ class Downloader:
         self.store, self.gw, self.media_root, self.device = store, gw, media_root, device
         self._wake = threading.Event()
         self._stop = threading.Event()
+        self._interrupt = threading.Event()  # makes a retry wait look again: a stop, a cancel, a wake
+        self._reconnected = 0.0  # time.monotonic() of the last connection change made by the user
         self._cancel: set[int] = set()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()  # current, _received, _samples, transitions
@@ -202,7 +211,7 @@ class Downloader:
         self.last_error: str | None = None
         self.chunk = CHUNK
         self.max_attempts = MAX_ATTEMPTS
-        self.backoff = 2.0  # seconds, doubled per attempt, capped at 60
+        self.backoff = 2.0  # seconds, doubled per attempt, capped at retry_max_minutes()
         self._later: dict[int, tuple[float, float]] = {}  # job id -> (not before, last delay)
         self._cleaned: dict[int, float] = {}  # row id -> last cleanup attempt
 
@@ -214,12 +223,63 @@ class Downloader:
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
+        self._interrupt.set()
 
     def wake(self) -> None:
         self._wake.set()
+        self._interrupt.set()
+
+    def reconnected(self) -> None:
+        """The user changed or re-made the Plex connection: a download waiting to
+        retry tries again now."""
+        self._reconnected = time.monotonic()
+        self._interrupt.set()
 
     def cancel(self, job_id: int) -> None:
         self._cancel.add(job_id)
+        self._interrupt.set()
+
+    def retry_forever(self) -> bool:
+        """Keep retrying a lost connection until it comes back, instead of failing
+        the job after max_attempts."""
+        return bool(self.store.get("retry_forever", False))
+
+    def retry_max_minutes(self) -> float:
+        """The longest wait between two retries, in minutes."""
+        try:
+            m = float(self.store.get("retry_max_minutes", RETRY_MAX_MINUTES))
+        except (TypeError, ValueError):
+            return float(RETRY_MAX_MINUTES)
+        return m if math.isfinite(m) and m > 0 else float(RETRY_MAX_MINUTES)
+
+    def _attempt_limit(self) -> int | None:
+        return None if self.retry_forever() else self.max_attempts
+
+    def _wait_to_retry(self, job: dict, seconds: float, attempts: int) -> bool:
+        """Wait before the next try. The wait can be minutes, so it ends early when
+        the downloader stops, the job is cancelled, downloads are paused, the user
+        changes or re-makes the Plex connection (or signs out), retries are turned
+        off past the attempt limit, or the longest wait is set lower. A wake for
+        anything else leaves it alone. True when stopping."""
+        started = time.monotonic()
+        while True:
+            self._interrupt.clear()  # before the checks, so a change after them still ends the wait
+            until = started + min(seconds, self.retry_max_minutes() * 60.0)
+            limit = self._attempt_limit()
+            self._set(retry_at=until, max_attempts=limit)
+            left = until - time.monotonic()
+            sid = self.store.get("server_id")
+            other = not sid or (bool(job["server_id"]) and sid != job["server_id"])
+            exceeded = limit is not None and attempts >= limit
+            if (self._stop.is_set() or job["id"] in self._cancel or self.store.get("paused", False)
+                    or other or exceeded or self._reconnected >= started or left <= 0):
+                return self._stop.is_set()
+            self._interrupt.wait(left)
+
+    def _retry_wait(self, attempts: int) -> float:
+        """Seconds to wait before retry number `attempts`: doubled each time, up to
+        the maximum. The exponent is clamped so days of retries cannot overflow."""
+        return min(self.retry_max_minutes() * 60.0, self.backoff * 2 ** min(attempts - 1, 30))
 
     def reserve_bytes(self) -> int:
         return int(float(self.store.get("reserve_gb", 10)) * (1 << 30))
@@ -230,7 +290,7 @@ class Downloader:
             self._samples = collections.deque([(time.monotonic(), 0)])
             self.current = {"id": job["id"], "title": label(job), "size": int(job["size"] or 0),
                             "bytes": int(job["bytes_done"] or 0), "state": "connecting", "attempt": 0,
-                            "max_attempts": self.max_attempts, "retry_at": None, "error": None}
+                            "max_attempts": self._attempt_limit(), "retry_at": None, "error": None}
             self.transitions.append("connecting")
 
     def _set(self, **fields) -> None:
@@ -354,6 +414,11 @@ class Downloader:
             # before anything was placed: wait, keeping the partial (never a failure)
             self.store.update(jid, status="queued", note=WAITING)
             log.info("waiting for its server: %s", label(job))
+        except Paused:
+            # paused mid-outage: requeue keeping the partial (claim clears the note on resume;
+            # attempts start fresh when the job runs again)
+            self.store.update(jid, status="queued", note="paused")
+            log.info("paused while retrying: %s", label(job))
         except Superseded:
             log.info("cancelled, the copy it would replace was removed: %s", label(job))
             self.cleanup(jid)
@@ -573,17 +638,25 @@ class Downloader:
                     attempts += 1
                     why = _why(e)
                     self.store.update(job["id"], note=f"retrying after: {why}"[:300])
-                    if attempts >= self.max_attempts:
+                    limit = self._attempt_limit()  # read each time: the setting can change mid-outage
+                    if limit is not None and attempts >= limit:
                         raise JobError(f"gave up after {attempts} attempts: {why}") from None
                     self.gw.invalidate()
-                    wait = min(60.0, self.backoff * 2 ** (attempts - 1))
+                    wait = self._retry_wait(attempts)
                     log.info("retry %d for %s in %.0fs: %s", attempts, label(job), wait, e)
                     self._set(state="retrying", retry_at=time.monotonic() + wait, attempt=attempts,
-                              error=why[:300])
-                    if self._stop.wait(wait):
+                              max_attempts=limit, error=why[:300])
+                    if self._wait_to_retry(job, wait, attempts):
                         raise JobError("shutting down") from None
                     if job["id"] in self._cancel:
                         raise Cancelled() from None
+                    if self.store.get("paused", False):
+                        raise Paused() from None
+                    if not self.store.get("server_id"):
+                        raise OtherServer("no Plex server selected") from None
+                    limit = self._attempt_limit()
+                    if limit is not None and attempts >= limit:
+                        raise JobError(f"gave up after {attempts} attempts: {why}") from None
             size = int(job["size"])
             if os.fstat(fd).st_size != size:
                 raise JobError(f"size mismatch: got {os.fstat(fd).st_size}, expected {size}")

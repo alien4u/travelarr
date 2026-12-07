@@ -457,6 +457,56 @@ class AppTest(PlexFixture):
             url = f"/static/{asset}?v={main_mod.asset_hash(asset)}"   # changes whenever the file does
             self.assertIn(f'"{url}"', r.text)
             self.assertEqual(self.c.get(url).status_code, 200)
+        self.assertIn('<script type="module" src="/static/app.js?v=', r.text)
+
+    def test_ui_modules_importmap_and_acyclic_graph(self):
+        r = self.c.get("/")
+        self.assertEqual(r.status_code, 200)
+        m = re.search(r'<script type="importmap">(.+?)</script>', r.text, re.DOTALL)
+        self.assertIsNotNone(m, "importmap missing from index.html")
+        imports = json.loads(m.group(1))["imports"]
+        expected = main_mod.static_modules()
+        self.assertTrue(expected)
+        self.assertEqual(imports, expected)
+        for url in imports.values():
+            self.assertIn(f'<link rel="modulepreload" href="{url}">', r.text)
+            self.assertEqual(self.c.get(url).status_code, 200, url)
+        # Audit every static/dynamic import across app.js and static/js/**/*.js:
+        # every target must be in the import map, never app.js, and the graph must be acyclic.
+        import_re = re.compile(
+            r"""(?:^|[\s;])(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)""",
+            re.MULTILINE,
+        )
+        all_files = {"/static/app.js": os.path.join(main_mod.STATIC, "app.js")}
+        for mod_url in imports:
+            rel = mod_url.removeprefix("/static/")
+            all_files[mod_url] = os.path.join(main_mod.STATIC, *rel.split("/"))
+        edges: dict[str, list[str]] = {}
+        for mod_url, fpath in all_files.items():
+            with open(fpath, encoding="utf-8") as fh:
+                src = fh.read()
+            deps = []
+            for g1, g2 in import_re.findall(src):
+                spec = g1 or g2
+                target = urllib.parse.urlsplit(urllib.parse.urljoin(f"http://x{mod_url}", spec)).path
+                self.assertNotEqual(target, "/static/app.js", f"{mod_url} must not import app.js")
+                self.assertIn(target, imports, f"{mod_url} imports unmapped module {spec} -> {target}")
+                deps.append(target)
+            edges[mod_url] = deps
+        visiting, visited = set(), set()
+
+        def dfs(node):
+            self.assertNotIn(node, visiting, f"import cycle involving {node}")
+            if node in visited:
+                return
+            visiting.add(node)
+            for nxt in edges.get(node, ()):
+                dfs(nxt)
+            visiting.remove(node)
+            visited.add(node)
+
+        for node in all_files:
+            dfs(node)
 
     # connection selection ----------------------------------------------------
     def test_probes_never_send_the_token(self):
@@ -878,6 +928,208 @@ class DownloadTest(PlexFixture):
         self.assertEqual(self.store.job(jid)["status"], "done")
         self.assertEqual(self.read(HEAT), self.fake.parts[1001])
         self.assertGreater(len(self.ranges(1001)), 3)
+
+    def test_retry_wait_doubles_up_to_the_setting(self):
+        self.dl.backoff = 2.0
+        self.assertEqual(self.dl.retry_max_minutes(), 7.0)
+        waits = [self.dl._retry_wait(n) for n in range(1, 13)]
+        self.assertEqual(waits, [2, 4, 8, 16, 32, 64, 128, 256, 420, 420, 420, 420])
+        self.assertEqual(self.dl._retry_wait(100_000), 420.0)
+        self.assertEqual(self.c.post("/api/settings", json={"retryMaxMinutes": 2}).json()["retryMaxMinutes"], 2.0)
+        self.assertEqual([self.dl._retry_wait(n) for n in (6, 7, 8)], [64, 120, 120])
+
+    def test_retry_settings_are_validated(self):
+        state = self.c.get("/api/state").json()
+        self.assertEqual((state["retryForever"], state["retryMaxMinutes"]), (False, 7.0))
+        for bad in ("inf", "nan", "", "ten", None, [1], True, False, 0, 0.5, -3):
+            self.assertEqual(self.c.post("/api/settings", json={"retryMaxMinutes": bad}).status_code, 400, bad)
+        self.assertEqual(self.dl.retry_max_minutes(), 7.0)
+        self.assertEqual(self.c.post("/api/settings", json={"retryMaxMinutes": "10"}).json()["retryMaxMinutes"], 10.0)
+        self.assertEqual(self.c.post("/api/settings", json={"retryMaxMinutes": 10 ** 6}).json()["retryMaxMinutes"], 1440.0)
+        self.assertIs(self.c.post("/api/settings", json={"retryForever": True}).json()["retryForever"], True)
+        self.assertIs(self.c.post("/api/settings", json={"retryForever": "yes"}).json()["retryForever"], False)
+
+    def test_retries_are_limited_by_default(self):
+        class Unset:   # a store where neither setting was ever saved
+            def get(self, key, default=None):
+                return default
+        real, self.dl.store = self.dl.store, Unset()
+        try:
+            self.assertIs(self.dl.retry_forever(), False)
+            self.assertEqual(self.dl._attempt_limit(), worker.MAX_ATTEMPTS)
+            self.assertEqual(self.dl.retry_max_minutes(), 7.0)
+        finally:
+            self.dl.store = real
+
+    def test_long_outage_does_not_fail_the_job_when_retrying_forever(self):
+        # far more failures in a row than max_attempts, with no progress between them
+        self.store.set("retry_forever", True)
+        self.store.set("retry_max_minutes", 0.00001)
+        self.dl.max_attempts = 3
+        self.fake.drop_after[1002] = 100_000
+        real, calls = self.dl._attempt, []
+
+        def flaky(job, fd, have, hashing=None):
+            calls.append(have)
+            if 1 < len(calls) <= 41:
+                raise worker.requests.ConnectionError("network is down")
+            return real(job, fd, have, hashing)
+        self.dl._attempt = flaky
+        jid = self.queue("102")
+        self.drain()
+        self.assertGreater(len(calls), 41)
+        self.assertEqual(self.store.job(jid)["status"], "done")
+        self.assertEqual(self.read(LOOSE), self.fake.parts[1002])
+
+    def test_cancel_ends_a_long_retry_wait(self):
+        self.store.set("retry_forever", True)
+        self.dl.backoff = 300.0   # the first wait is the full five minutes
+        self.fake.drop_every[1002] = 100_000
+        jid = self.queue("102")
+        t = threading.Thread(target=self.dl._process, args=(self.store.next_queued(),), daemon=True)
+        t.start()
+        deadline = time.monotonic() + 10
+        while (self.dl.snapshot() or {}).get("state") != "retrying" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertGreater(self.dl.snapshot()["retry_in"], 200)
+        self.dl.cancel(jid + 1000)   # another job's cancel does not end this one's wait
+        t.join(0.3)
+        self.assertTrue(t.is_alive())
+        self.assertEqual(self.c.post(f"/api/jobs/{jid}/cancel").status_code, 200)
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(self.store.job(jid)["status"], "cancelled")
+        self.assertFalse(os.path.lexists(self.part(LOOSE)))
+
+    def test_selecting_another_server_ends_a_long_retry_wait(self):
+        self.store.set("retry_forever", True)
+        self.dl.backoff = 300.0
+        self.fake.drop_every[1002] = 100_000
+        jid = self.queue("102")
+        t = threading.Thread(target=self.dl._process, args=(self.store.next_queued(),), daemon=True)
+        t.start()
+        deadline = time.monotonic() + 10
+        while (self.dl.snapshot() or {}).get("state") != "retrying" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.dl.wake()   # a wake alone (something queued, a setting saved) does not end the wait
+        t.join(0.3)
+        self.assertTrue(t.is_alive())
+        self.store.set("server_id", "other")   # what POST /api/server does, then it wakes the worker
+        self.dl.wake()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        job = self.store.job(jid)
+        self.assertEqual((job["status"], job["note"]), ("queued", worker.WAITING))
+        self.assertTrue(os.path.lexists(self.part(LOOSE)))   # the partial is kept for later
+
+    def waiting_to_retry(self, rk="102", pid=1002):
+        """A download whose connection dropped once, now in a five-minute retry wait."""
+        self.store.set("retry_forever", True)
+        self.dl.backoff = 300.0
+        self.fake.drop_after[pid] = 100_000
+        jid = self.queue(rk)
+        t = threading.Thread(target=self.dl._process, args=(self.store.next_queued(),), daemon=True)
+        t.start()
+        deadline = time.monotonic() + 10
+        while (self.dl.snapshot() or {}).get("state") != "retrying" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertGreater(self.dl.snapshot()["retry_in"], 200)
+        return jid, t
+
+    def retried_at_once(self, jid, t):
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(self.store.job(jid)["status"], "done")
+        self.assertEqual(self.read(LOOSE), self.fake.parts[1002])
+
+    def test_connecting_again_retries_at_once(self):
+        jid, t = self.waiting_to_retry()
+        self.assertEqual(self.connect().status_code, 200)   # Settings > Connect again
+        self.retried_at_once(jid, t)
+
+    def test_a_new_address_for_the_same_server_retries_at_once(self):
+        jid, t = self.waiting_to_retry()
+        r = self.c.post("/api/server", json={"id": "srv1", "name": "Home"})
+        self.assertEqual(r.status_code, 200)
+        self.retried_at_once(jid, t)
+
+    def test_a_connection_change_before_the_wait_does_not_skip_it(self):
+        self.dl.reconnected()
+        jid, t = self.waiting_to_retry()
+        t.join(0.3)
+        self.assertTrue(t.is_alive())
+        self.dl.cancel(jid)
+        t.join(5)
+
+    def test_a_lower_longest_wait_ends_a_wait_already_past_it(self):
+        jid, t = self.waiting_to_retry()
+        self.assertEqual(self.c.post("/api/settings", json={"retryMaxMinutes": 2}).status_code, 200)
+        t.join(0.3)
+        self.assertTrue(t.is_alive())                        # two minutes are not up
+        self.assertLessEqual(self.dl.snapshot()["retry_in"], 120)  # and the countdown follows
+        self.store.set("retry_max_minutes", 0.0001)
+        self.dl.wake()
+        self.retried_at_once(jid, t)
+
+    def test_stop_ends_a_long_retry_wait(self):
+        self.dl.backoff = 300.0
+        self.fake.drop_every[1002] = 100_000
+        self.queue("102")
+        t = threading.Thread(target=self.dl._process, args=(self.store.next_queued(),), daemon=True)
+        t.start()
+        deadline = time.monotonic() + 10
+        while (self.dl.snapshot() or {}).get("state") != "retrying" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.dl.stop()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+
+    def test_pause_ends_a_long_retry_wait_and_requeues(self):
+        jid, t = self.waiting_to_retry()
+        self.assertEqual(self.c.post("/api/settings", json={"paused": True}).status_code, 200)
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        job = self.store.job(jid)
+        self.assertEqual((job["status"], job["note"]), ("queued", "paused"))
+        self.assertTrue(os.path.lexists(self.part(LOOSE)))
+
+    def test_disabling_retry_forever_mid_wait_updates_and_fails_past_limit(self):
+        self.dl.max_attempts = 2
+        jid, t = self.waiting_to_retry()
+        # attempt 1 < limit 2: turning retryForever off updates live max_attempts without ending the wait
+        self.assertIsNone(self.dl.snapshot()["max_attempts"])
+        self.assertEqual(self.c.post("/api/settings", json={"retryForever": False}).status_code, 200)
+        t.join(0.3)
+        self.assertTrue(t.is_alive())
+        self.assertEqual(self.dl.snapshot()["max_attempts"], 2)
+        # attempt 1 >= limit 1: ends the wait immediately and fails
+        self.dl.max_attempts = 1
+        self.dl.wake()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(self.store.job(jid)["status"], "failed")
+        self.assertIn("gave up after 1 attempts", self.store.job(jid)["error"])
+
+    def test_signout_ends_a_long_retry_wait(self):
+        jid, t = self.waiting_to_retry()
+        self.assertEqual(self.c.post("/api/auth/signout").status_code, 200)
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        job = self.store.job(jid)
+        self.assertEqual((job["status"], job["note"]), ("queued", worker.WAITING))
+        self.assertTrue(os.path.lexists(self.part(LOOSE)))
+
+    def test_failed_connect_does_not_wake_retry_wait(self):
+        jid, t = self.waiting_to_retry()
+        self.fake.stop()
+        try:
+            self.assertEqual(self.connect().status_code, 409)
+            t.join(0.3)
+            self.assertTrue(t.is_alive())
+            self.assertEqual(self.dl.snapshot()["attempt"], 1)
+        finally:
+            self.dl.cancel(jid)
+            t.join(5)
 
     def test_repeated_unvalidated_drops_give_up(self):
         self.fake.no_etag.add(1002)

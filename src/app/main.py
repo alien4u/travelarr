@@ -28,7 +28,7 @@ from .resync import ResyncError
 from .store import Store, label, now
 from .worker import CHANGED, Downloader
 
-VERSION = "3.7.0"
+VERSION = "3.8.0"
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 LOCAL_NOTE = "deleted in Local Files"
 MAX_QUEUE_KEYS = 200  # bounds the Plex requests one queue call makes
@@ -36,8 +36,23 @@ log = logging.getLogger("travelarr")
 
 
 def asset_hash(name: str) -> str:
-    with open(os.path.join(STATIC, name), "rb") as fh:
+    with open(os.path.join(STATIC, *name.split("/")), "rb") as fh:
         return hashlib.sha256(fh.read()).hexdigest()[:12]
+
+
+def static_modules() -> dict[str, str]:
+    """Map '/static/js/...' to content-hashed URLs for browser import maps and preloads."""
+    base = os.path.join(STATIC, "js")
+    out: dict[str, str] = {}
+    if not os.path.isdir(base):
+        return out
+    for root, dirs, files in os.walk(base):
+        dirs.sort()
+        for name in sorted(files):
+            if name.endswith(".js"):
+                rel = os.path.relpath(os.path.join(root, name), STATIC).replace(os.sep, "/")
+                out[f"/static/{rel}"] = f"/static/{rel}?v={asset_hash(rel)}"
+    return out
 
 
 def device_name() -> str:
@@ -305,6 +320,8 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
             "connError": gw._fail[1] if getattr(gw, "_fail", None) else None,
             "paused": bool(store.get("paused", False)),
             "reserveGb": store.get("reserve_gb", 10),
+            "retryForever": dl.retry_forever(),
+            "retryMaxMinutes": dl.retry_max_minutes(),
             "mediaVersion": gw.version_pref(),
             "plexOptimize": gw.optimize_on(),
             "mediaRoot": media_root,
@@ -326,6 +343,7 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
     @app.post("/api/auth/signout")
     def auth_signout():
         gw.sign_out()
+        dl.wake()
         return {"ok": True}
 
     @app.get("/api/servers")
@@ -337,14 +355,16 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
         with resync.LOCK:  # never in the middle of a re-sync check
             gw.select_server(body["id"], body.get("name"), body.get("preferredUrl"),
                              bool(body.get("allowRelay")))
-        dl.wake()  # jobs waiting for this server can run again
+        dl.wake()  # jobs waiting for this server can run again (and old server's retrying job requeues)
         gw.server()
+        dl.reconnected()  # and one waiting to retry tries the new connection now
         return {"conn": gw.conn}
 
     @app.post("/api/connect")
     def connect():
         gw.reset()
         gw.server()
+        dl.reconnected()  # a download waiting to retry tries again now
         return {"conn": gw.conn}
 
     @app.post("/api/settings")
@@ -357,6 +377,20 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
             if not math.isfinite(gb):
                 return err(400, "The free space to keep must be a number of GB", "bad_request")
             store.set("reserve_gb", max(0.0, gb))
+        if "retryMaxMinutes" in body:
+            raw = body["retryMaxMinutes"]
+            try:
+                minutes = math.nan if isinstance(raw, bool) else float(raw)
+            except (TypeError, ValueError):
+                minutes = math.nan
+            if not math.isfinite(minutes) or minutes < 1:
+                return err(400, "The longest wait between retries must be a number of minutes, 1 or more",
+                           "bad_request")
+            store.set("retry_max_minutes", min(minutes, 1440.0))
+            dl.wake()  # a wait already longer than this ends
+        if "retryForever" in body:
+            store.set("retry_forever", body["retryForever"] is True)
+            dl.wake()  # updates the live limit and ends a wait already past it
         if "mediaVersion" in body:
             if body["mediaVersion"] not in VERSION_PREFS:
                 return err(400, f"mediaVersion must be one of {', '.join(VERSION_PREFS)}", "bad_request")
@@ -649,8 +683,14 @@ def create_app(data_dir: str | None = None, media_root: str | None = None,
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     with open(os.path.join(STATIC, "index.html"), encoding="utf-8") as fh:
         # changed contents are a new URL (not only a new version: a build between releases
-        # changes them too), so browsers never run an old app.js after an update
+        # changes them too), so browsers never run an old app.js or module after an update
         page = re.sub(r'"(/static/([\w.-]+\.(?:js|css)))"', lambda m: f'"{m[1]}?v={asset_hash(m[2])}"', fh.read())
+    modules = static_modules()
+    if modules:
+        imap = json.dumps({"imports": modules}, separators=(",", ":")).replace("<", "\\u003c")
+        preloads = "\n".join(f'<link rel="modulepreload" href="{url}">' for url in modules.values())
+        head_extra = f'<script type="importmap">{imap}</script>\n{preloads}\n'
+        page = page.replace("</head>", f"{head_extra}</head>", 1)
 
     @app.get("/")
     def index():
